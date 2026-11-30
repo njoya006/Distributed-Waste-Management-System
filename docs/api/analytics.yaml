@@ -1,0 +1,484 @@
+openapi: 3.1.0
+
+info:
+  title: DWMS Analytics API — Waste Volume
+  version: 0.1.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    Contract for Feature 45 (waste-volume analytics) of the Distributed
+    Waste Management System. It is served by the new `analytics` service
+    (`services/analytics/`, Python + FastAPI) and reached only through the
+    API gateway under `/api/v1/analytics`.
+
+    **Who can call it.** Only `supervisor` and `admin` roles (see ADR-0001).
+    `citizen` and `field_agent` tokens receive `403`.
+
+    **Tenancy.** Results are always limited to the caller's `tenant_id`
+    claim. The gateway removes any client-supplied `X-Tenant-Id` header and
+    sets it from the JWT. Only an `admin` may pass the `tenant_id` query
+    parameter to read another district.
+
+    **Amount buckets.** The same values as the Location Reporting API and
+    the palette: `empty`, `low`, `moderate`, `high`, `overflow`. Analytics
+    adds `unknown` for a waste location whose latest report is older than
+    7 days at the end of the requested period, matching the palette's
+    "Unknown / stale" rule.
+
+    **Locations vs reports.** A waste location can receive many reports.
+    `locations` counts each location once, using its latest report at the
+    end of the period. `reports` counts every report submitted during the
+    period.
+
+    **Freshness.** The analytics service does not read the `locations`
+    database directly. It keeps its own read model fed by location events,
+    so its data can lag behind the live map. Every response carries
+    `data_as_of`, the timestamp of the newest event applied. How the read
+    model is built is recorded in the analytics ADR
+    (`docs/obj3/analytics-adr`).
+
+servers:
+  - url: /
+    description: API gateway on the current host.
+
+tags:
+  - name: Analytics
+    description: Aggregated waste-volume figures.
+  - name: Health
+    description: Service health.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/v1/analytics/volume/summary:
+    get:
+      operationId: getVolumeSummary
+      summary: Waste volume totals for a period
+      description: |
+        Returns how many waste locations sit in each amount bucket at the
+        end of the period, and how many reports were submitted per bucket
+        during the period.
+      tags: [Analytics]
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/WasteType'
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Summary computed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeSummary'
+              example:
+                tenant_id: district-douala-01
+                from: '2026-11-01T00:00:00Z'
+                to: '2026-12-01T00:00:00Z'
+                data_as_of: '2026-11-30T23:58:12Z'
+                locations:
+                  total: 412
+                  by_bucket: { empty: 60, low: 98, moderate: 121, high: 84, overflow: 31, unknown: 18 }
+                reports:
+                  total: 1530
+                  by_bucket: { empty: 210, low: 402, moderate: 488, high: 301, overflow: 129 }
+                overflow_share: 0.075
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/analytics/volume/timeseries:
+    get:
+      operationId: getVolumeTimeseries
+      summary: Reports per amount bucket over time
+      description: |
+        Splits the period into intervals and counts the reports in each
+        bucket per interval. Intervals start at midnight in the `tz` time
+        zone; weeks start on Monday. A request that would return more than
+        400 intervals is rejected with `RANGE_TOO_LARGE`.
+      tags: [Analytics]
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - name: interval
+          in: query
+          required: false
+          description: Size of each interval.
+          schema:
+            type: string
+            enum: [day, week, month]
+            default: day
+        - name: tz
+          in: query
+          required: false
+          description: IANA time zone used to cut intervals.
+          schema:
+            type: string
+            default: Africa/Douala
+            example: Africa/Douala
+        - $ref: '#/components/parameters/WasteType'
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Time series computed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeTimeseries'
+              example:
+                tenant_id: district-douala-01
+                from: '2026-11-01T00:00:00Z'
+                to: '2026-11-03T00:00:00Z'
+                interval: day
+                tz: Africa/Douala
+                data_as_of: '2026-11-30T23:58:12Z'
+                points:
+                  - start: '2026-11-01T00:00:00+01:00'
+                    total: 48
+                    by_bucket: { empty: 6, low: 13, moderate: 15, high: 10, overflow: 4 }
+                  - start: '2026-11-02T00:00:00+01:00'
+                    total: 55
+                    by_bucket: { empty: 8, low: 14, moderate: 17, high: 11, overflow: 5 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/analytics/volume/areas:
+    get:
+      operationId: getVolumeByArea
+      summary: Waste volume grouped into grid cells
+      description: |
+        Groups waste locations inside a bounding box into geohash cells and
+        returns one GeoJSON point (the cell centre) per non-empty cell. The
+        bucket of a location is its latest report at the end of the
+        period. The result is meant for charts and for the heatmap export
+        (Feature 47). At most 5000 cells are returned; a larger result is
+        rejected with `TOO_MANY_CELLS`, so the client should zoom in or
+        lower `precision`.
+      tags: [Analytics]
+      parameters:
+        - name: bbox
+          in: query
+          required: true
+          description: |
+            `minLon,minLat,maxLon,maxLat` in WGS 84 (EPSG:4326).
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 4
+            maxItems: 4
+            items:
+              type: number
+          example: [9.65, 3.98, 9.80, 4.10]
+        - name: precision
+          in: query
+          required: false
+          description: Geohash length. 5 ≈ 4.9 km cells, 6 ≈ 1.2 km, 7 ≈ 150 m.
+          schema:
+            type: integer
+            minimum: 4
+            maximum: 7
+            default: 6
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/WasteType'
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Cells computed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/AreaCollection'
+              example:
+                type: FeatureCollection
+                tenant_id: district-douala-01
+                data_as_of: '2026-11-30T23:58:12Z'
+                features:
+                  - type: Feature
+                    id: s0wzhc
+                    geometry: { type: Point, coordinates: [9.7064, 4.0512] }
+                    properties:
+                      geohash: s0wzhc
+                      locations: 14
+                      by_bucket: { empty: 1, low: 3, moderate: 5, high: 3, overflow: 2, unknown: 0 }
+                      dominant_bucket: moderate
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Liveness and read-model lag
+      description: |
+        Internal endpoint, not routed by the gateway. Returns `503` when
+        the service cannot reach its database or when the read model is
+        more than 15 minutes behind.
+      tags: [Health]
+      security: []
+      responses:
+        '200':
+          description: Service healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example: { status: ok, data_as_of: '2026-11-30T23:58:12Z', lag_seconds: 4 }
+        '503':
+          description: Service unhealthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example: { status: degraded, data_as_of: '2026-11-30T23:30:00Z', lag_seconds: 1692 }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 access token issued by the gateway (ADR-0001).
+
+  parameters:
+    From:
+      name: from
+      in: query
+      required: true
+      description: Start of the period (inclusive), RFC 3339.
+      schema: { type: string, format: date-time }
+      example: '2026-11-01T00:00:00Z'
+    To:
+      name: to
+      in: query
+      required: true
+      description: |
+        End of the period (exclusive), RFC 3339. Must be after `from` and
+        at most 366 days later.
+      schema: { type: string, format: date-time }
+      example: '2026-12-01T00:00:00Z'
+    WasteType:
+      name: waste_type
+      in: query
+      required: false
+      description: Keep only these waste types. Repeat or comma-separate. Default is all types.
+      style: form
+      explode: false
+      schema:
+        type: array
+        items: { $ref: '#/components/schemas/WasteType' }
+    TenantId:
+      name: tenant_id
+      in: query
+      required: false
+      description: Admin only. Reads another district; other roles get `403` if it differs from their own.
+      schema: { type: string }
+      example: district-douala-01
+
+  headers:
+    CacheControl:
+      description: Figures may be cached by the client for 60 seconds.
+      schema: { type: string, example: 'private, max-age=60' }
+
+  responses:
+    BadRequest:
+      description: |
+        Invalid query. Codes: `VALIDATION_ERROR`, `RANGE_TOO_LARGE`,
+        `TOO_MANY_CELLS`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          example:
+            error: { code: RANGE_TOO_LARGE, message: The period must not exceed 366 days or 400 intervals. }
+    Unauthorized:
+      description: Missing, expired or invalid access token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          example:
+            error: { code: UNAUTHORIZED, message: A valid access token is required. }
+    Forbidden:
+      description: The caller's role or district does not allow this request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          example:
+            error: { code: FORBIDDEN, message: Analytics is limited to supervisors and admins. }
+    InternalError:
+      description: Unexpected internal server error.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          example:
+            error: { code: INTERNAL_SERVER_ERROR, message: An unexpected error occurred. }
+
+  schemas:
+    AmountBucket:
+      type: string
+      enum: [empty, low, moderate, high, overflow]
+    WasteType:
+      type: string
+      enum: [household, plastic, organic, construction, electronic, hazardous, mixed, other]
+
+    ReportCounts:
+      type: object
+      description: Report counts per amount bucket. Reports never have `unknown`.
+      additionalProperties: false
+      required: [empty, low, moderate, high, overflow]
+      properties:
+        empty: { type: integer, minimum: 0 }
+        low: { type: integer, minimum: 0 }
+        moderate: { type: integer, minimum: 0 }
+        high: { type: integer, minimum: 0 }
+        overflow: { type: integer, minimum: 0 }
+
+    LocationCounts:
+      type: object
+      description: Location counts per amount bucket, plus `unknown` for stale locations.
+      additionalProperties: false
+      required: [empty, low, moderate, high, overflow, unknown]
+      properties:
+        empty: { type: integer, minimum: 0 }
+        low: { type: integer, minimum: 0 }
+        moderate: { type: integer, minimum: 0 }
+        high: { type: integer, minimum: 0 }
+        overflow: { type: integer, minimum: 0 }
+        unknown: { type: integer, minimum: 0 }
+
+    Period:
+      type: object
+      required: [tenant_id, from, to, data_as_of]
+      properties:
+        tenant_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        data_as_of:
+          type: string
+          format: date-time
+          description: Timestamp of the newest location event applied to the read model.
+
+    VolumeSummary:
+      allOf:
+        - $ref: '#/components/schemas/Period'
+        - type: object
+          required: [locations, reports, overflow_share]
+          properties:
+            locations:
+              type: object
+              required: [total, by_bucket]
+              properties:
+                total: { type: integer, minimum: 0 }
+                by_bucket: { $ref: '#/components/schemas/LocationCounts' }
+            reports:
+              type: object
+              required: [total, by_bucket]
+              properties:
+                total: { type: integer, minimum: 0 }
+                by_bucket: { $ref: '#/components/schemas/ReportCounts' }
+            overflow_share:
+              type: number
+              minimum: 0
+              maximum: 1
+              description: Share of locations in `overflow`; 0 when there are no locations.
+
+    VolumeTimeseries:
+      allOf:
+        - $ref: '#/components/schemas/Period'
+        - type: object
+          required: [interval, tz, points]
+          properties:
+            interval: { type: string, enum: [day, week, month] }
+            tz: { type: string }
+            points:
+              type: array
+              maxItems: 400
+              description: One entry per interval, oldest first. Empty intervals are included with zero counts.
+              items:
+                type: object
+                required: [start, total, by_bucket]
+                properties:
+                  start: { type: string, format: date-time }
+                  total: { type: integer, minimum: 0 }
+                  by_bucket: { $ref: '#/components/schemas/ReportCounts' }
+
+    AreaCollection:
+      type: object
+      required: [type, tenant_id, data_as_of, features]
+      properties:
+        type: { const: FeatureCollection }
+        tenant_id: { type: string }
+        data_as_of: { type: string, format: date-time }
+        features:
+          type: array
+          maxItems: 5000
+          items:
+            type: object
+            required: [type, id, geometry, properties]
+            properties:
+              type: { const: Feature }
+              id: { type: string, description: Same as `properties.geohash`. }
+              geometry:
+                type: object
+                required: [type, coordinates]
+                properties:
+                  type: { const: Point }
+                  coordinates:
+                    type: array
+                    description: '[longitude, latitude] of the cell centre.'
+                    minItems: 2
+                    maxItems: 2
+                    items: { type: number }
+              properties:
+                type: object
+                required: [geohash, locations, by_bucket, dominant_bucket]
+                properties:
+                  geohash: { type: string, minLength: 4, maxLength: 7 }
+                  locations: { type: integer, minimum: 1 }
+                  by_bucket: { $ref: '#/components/schemas/LocationCounts' }
+                  dominant_bucket:
+                    description: Bucket with the most locations; ties go to the fuller bucket.
+                    oneOf:
+                      - $ref: '#/components/schemas/AmountBucket'
+                      - const: unknown
+
+    Health:
+      type: object
+      required: [status, data_as_of, lag_seconds]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        data_as_of: { type: [string, 'null'], format: date-time }
+        lag_seconds: { type: [integer, 'null'], minimum: 0 }
+
+    ApiError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Machine-readable error code.
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              description: Human-readable explanation of the error.
