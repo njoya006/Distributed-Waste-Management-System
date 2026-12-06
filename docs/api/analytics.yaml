@@ -12,19 +12,21 @@ info:
     (`services/analytics/`, Python + FastAPI) and reached only through the
     API gateway under `/api/v1/analytics`.
 
-    **Who can call it.** Only `supervisor` and `admin` roles (see ADR-0001).
-    `citizen` and `field_agent` tokens receive `403`.
+    **Who can call it.** Only `supervisor` and `admin` roles. `citizen` and
+    `field_agent` tokens receive `403`. The access token comes from Feature 12
+    (JWT login & refresh) and the roles from Feature 16 (RBAC & membership);
+    the role names here are provisional until Feature 16 is merged.
 
     **Tenancy.** Results are always limited to the caller's `tenant_id`
     claim. The gateway removes any client-supplied `X-Tenant-Id` header and
     sets it from the JWT. Only an `admin` may pass the `tenant_id` query
     parameter to read another district.
 
-    **Amount buckets.** The same values as the Location Reporting API and
-    the palette: `empty`, `low`, `moderate`, `high`, `overflow`. Analytics
-    adds `unknown` for a waste location whose latest report is older than
-    7 days at the end of the requested period, matching the palette's
-    "Unknown / stale" rule.
+    **Amount buckets.** The buckets of the README palette specification
+    (Dimension A — waste amount): `empty`, `low`, `moderate`, `high`,
+    `overflow`. Analytics adds `unknown` for a waste location whose latest
+    report is older than 7 days at the end of the requested period,
+    matching the palette's "Unknown / stale" rule.
 
     **Locations vs reports.** A waste location can receive many reports.
     `locations` counts each location once, using its latest report at the
@@ -35,8 +37,8 @@ info:
     database directly. It keeps its own read model fed by location events,
     so its data can lag behind the live map. Every response carries
     `data_as_of`, the timestamp of the newest event applied. How the read
-    model is built is recorded in the analytics ADR
-    (`docs/obj3/analytics-adr`).
+    model is built will be recorded in the Feature 45 ADR (module branch
+    `docs/obj3/analytics-adr`).
 
 servers:
   - url: /
@@ -136,8 +138,8 @@ paths:
                 $ref: '#/components/schemas/VolumeTimeseries'
               example:
                 tenant_id: district-douala-01
-                from: '2026-11-01T00:00:00Z'
-                to: '2026-11-03T00:00:00Z'
+                from: '2026-11-01T00:00:00+01:00'
+                to: '2026-11-03T00:00:00+01:00'
                 interval: day
                 tz: Africa/Douala
                 data_as_of: '2026-11-30T23:58:12Z'
@@ -254,7 +256,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: RS256 access token issued by the gateway (ADR-0001).
+      description: Access token issued by the gateway (Feature 12, JWT login & refresh).
 
   parameters:
     From:
