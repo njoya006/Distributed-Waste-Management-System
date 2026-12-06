@@ -1,0 +1,29 @@
+# Compose service block for the analytics service (Feature 45).
+# The root docker-compose.yml belongs to Feature 1 (feat/chore/compose-scaffold) and is
+# not on main yet. This block goes under `services:` there; paths are relative to the
+# repository root. Ports 8000-8005 are already used by the other services.
+services:
+    analytics:
+        build: ./services/analytics
+        container_name: dwms-analytics
+        restart: unless-stopped
+        networks: [dwms-net]
+        environment:
+            DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dwms}:${POSTGRES_PASSWORD:-change-me-local-dev-only}@postgis:5432/${POSTGRES_DB:-dwms}
+            ANALYTICS_DB_SCHEMA: analytics
+        ports:
+            - '8006:8006'
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'python',
+                    '-c',
+                    "import urllib.request; urllib.request.urlopen('http://localhost:8006/healthz', timeout=3)",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+            start_period: 20s
+        depends_on:
+            postgis: { condition: service_healthy }

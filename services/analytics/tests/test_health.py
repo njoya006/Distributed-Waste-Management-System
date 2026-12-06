@@ -1,0 +1,83 @@
+from collections.abc import Iterator
+from datetime import timedelta
+
+import httpx
+import pytest
+
+from app.config import get_settings
+from app.db import get_engine
+from app.health import DatabaseProbe, evaluate
+from tests.conftest import NOW, FakeProbe
+
+MAX_LAG = 900
+
+
+@pytest.mark.anyio
+async def test_healthy_without_read_model(client: httpx.AsyncClient) -> None:
+    response = await client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "data_as_of": None, "lag_seconds": None}
+
+
+@pytest.mark.anyio
+async def test_database_down_is_503(client: httpx.AsyncClient, probe: FakeProbe) -> None:
+    probe.up = False
+    probe.newest_event = NOW - timedelta(seconds=10)
+    response = await client.get("/healthz")
+    assert response.status_code == 503
+    # Without the database the read-model position is unknown, so it is not reported.
+    assert response.json() == {"status": "degraded", "data_as_of": None, "lag_seconds": None}
+
+
+@pytest.mark.anyio
+async def test_reports_read_model_lag(client: httpx.AsyncClient, probe: FakeProbe) -> None:
+    probe.newest_event = NOW - timedelta(seconds=4)
+    response = await client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "data_as_of": "2026-12-06T11:59:56Z",
+        "lag_seconds": 4,
+    }
+
+
+@pytest.mark.anyio
+async def test_read_model_too_far_behind_is_503(
+    client: httpx.AsyncClient, probe: FakeProbe
+) -> None:
+    probe.newest_event = NOW - timedelta(seconds=1692)
+    response = await client.get("/healthz")
+    assert response.status_code == 503
+    assert response.json()["status"] == "degraded"
+    assert response.json()["lag_seconds"] == 1692
+
+
+@pytest.mark.parametrize(
+    ("lag_seconds", "status"),
+    [(0, "ok"), (MAX_LAG, "ok"), (MAX_LAG + 1, "degraded")],
+)
+def test_lag_limit_is_inclusive(lag_seconds: int, status: str) -> None:
+    health = evaluate(True, NOW - timedelta(seconds=lag_seconds), NOW, MAX_LAG)
+    assert health.status == status
+    assert health.lag_seconds == lag_seconds
+
+
+def test_event_newer_than_clock_counts_as_no_lag() -> None:
+    health = evaluate(True, NOW + timedelta(seconds=5), NOW, MAX_LAG)
+    assert health.status == "ok"
+    assert health.lag_seconds == 0
+
+
+@pytest.fixture
+def unreachable_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://dwms:x@127.0.0.1:1/dwms?connect_timeout=2")
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+    yield
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+
+
+@pytest.mark.usefixtures("unreachable_database")
+def test_database_probe_reports_unreachable_database() -> None:
+    assert DatabaseProbe().database_up() is False
