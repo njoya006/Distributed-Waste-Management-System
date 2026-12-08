@@ -1,3 +1,4 @@
+import time
 from collections.abc import Iterator
 from datetime import timedelta
 
@@ -70,7 +71,8 @@ def test_event_newer_than_clock_counts_as_no_lag() -> None:
 
 @pytest.fixture
 def unreachable_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    monkeypatch.setenv("DATABASE_URL", "postgresql://dwms:x@127.0.0.1:1/dwms?connect_timeout=2")
+    # No connect_timeout in the URL: the service's own default must stop the attempt.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://dwms:x@127.0.0.1:1/dwms")
     get_settings.cache_clear()
     get_engine.cache_clear()
     yield
@@ -79,5 +81,8 @@ def unreachable_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("unreachable_database")
-def test_database_probe_reports_unreachable_database() -> None:
+def test_database_probe_fails_fast_on_unreachable_database() -> None:
+    started = time.monotonic()
     assert DatabaseProbe().database_up() is False
+    # Without a connect timeout this hung for minutes on Windows.
+    assert time.monotonic() - started < 10

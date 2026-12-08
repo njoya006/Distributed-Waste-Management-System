@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     )
     # docs/api/analytics.yaml: /healthz returns 503 past 15 minutes of read-model lag.
     max_read_model_lag_seconds: int = Field(default=900, gt=0)
+    # Without a limit, connecting to a missing database can hang instead of failing.
+    db_connect_timeout_seconds: int = Field(default=2, gt=0)
 
     @field_validator("database_url")
     @classmethod

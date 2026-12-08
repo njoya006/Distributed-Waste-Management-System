@@ -9,6 +9,7 @@ def test_defaults_use_own_schema_and_15_minute_lag(monkeypatch: pytest.MonkeyPat
     settings = Settings(_env_file=None)
     assert settings.db_schema == "analytics"
     assert settings.max_read_model_lag_seconds == 900
+    assert settings.db_connect_timeout_seconds == 2
 
 
 def test_asyncpg_url_from_env_example_uses_psycopg(monkeypatch: pytest.MonkeyPatch) -> None:
