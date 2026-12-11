@@ -10,7 +10,7 @@ from app.config import get_settings
 from app.db import get_engine
 from app.health import evaluate
 from app.readmodel import PostgresReadModel
-from tests.conftest import NOW, FakeProbe
+from tests.conftest import NOW, Check, FakeProbe
 
 MAX_LAG = 900
 
@@ -23,13 +23,19 @@ async def test_healthy_before_first_poll(client: httpx.AsyncClient) -> None:
 
 
 @pytest.mark.anyio
-async def test_database_down_is_503(client: httpx.AsyncClient, probe: FakeProbe) -> None:
+async def test_database_down_is_503(
+    client: httpx.AsyncClient, probe: FakeProbe, contract_schema: Check
+) -> None:
     probe.up = False
     probe.newest_event = NOW - timedelta(seconds=10)
     response = await client.get("/healthz")
     assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "SERVICE_DEGRADED"
     # Without the database the read-model position is unknown, so it is not reported.
-    assert response.json() == {"status": "degraded", "data_as_of": None, "lag_seconds": None}
+    assert error["details"] == {"status": "degraded", "data_as_of": None, "lag_seconds": None}
+    assert error["request_id"] == response.headers["X-Request-Id"]
+    contract_schema("ErrorEnvelope", response.json())
 
 
 @pytest.mark.anyio
@@ -40,11 +46,13 @@ async def test_missing_tables_are_503(client: httpx.AsyncClient, probe: FakeProb
     probe.data_as_of = no_table  # type: ignore[method-assign]
     response = await client.get("/healthz")
     assert response.status_code == 503
-    assert response.json()["status"] == "degraded"
+    assert response.json()["error"]["details"]["status"] == "degraded"
 
 
 @pytest.mark.anyio
-async def test_reports_read_model_lag(client: httpx.AsyncClient, probe: FakeProbe) -> None:
+async def test_reports_read_model_lag(
+    client: httpx.AsyncClient, probe: FakeProbe, contract_schema: Check
+) -> None:
     probe.newest_event = NOW - timedelta(seconds=4)
     response = await client.get("/healthz")
     assert response.status_code == 200
@@ -53,6 +61,7 @@ async def test_reports_read_model_lag(client: httpx.AsyncClient, probe: FakeProb
         "data_as_of": "2026-12-06T11:59:56Z",
         "lag_seconds": 4,
     }
+    contract_schema("Health", response.json())
 
 
 @pytest.mark.anyio
@@ -62,8 +71,9 @@ async def test_read_model_too_far_behind_is_503(
     probe.newest_event = NOW - timedelta(seconds=1692)
     response = await client.get("/healthz")
     assert response.status_code == 503
-    assert response.json()["status"] == "degraded"
-    assert response.json()["lag_seconds"] == 1692
+    error = response.json()["error"]
+    assert error["message"] == "The read model is 1692 s behind (limit 900 s)."
+    assert error["details"]["lag_seconds"] == 1692
 
 
 @pytest.mark.parametrize(

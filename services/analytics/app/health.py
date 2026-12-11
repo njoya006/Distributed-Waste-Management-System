@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import Settings, get_settings
+from app.errors import error_response
 
 
 class Health(BaseModel):
@@ -43,11 +44,12 @@ def evaluate(
     )
 
 
-router = APIRouter(tags=["Health"])
+router = APIRouter(tags=["obj3"])
 
 
-@router.get("/healthz", response_model=Health, responses={503: {"model": Health}})
+@router.get("/healthz", response_model=Health)
 def healthz(
+    request: Request,
     probe: Annotated[HealthProbe, Depends(get_probe)],
     settings: Annotated[Settings, Depends(get_settings)],
     now: Annotated[datetime, Depends(get_now)],
@@ -61,7 +63,12 @@ def healthz(
         except SQLAlchemyError:  # e.g. the poller has not applied the migrations yet
             database_up = False
     health = evaluate(database_up, data_as_of, now, settings.max_read_model_lag_seconds)
-    return JSONResponse(
-        health.model_dump(mode="json"),
-        status_code=200 if health.status == "ok" else 503,
-    )
+    if health.status == "ok":
+        return JSONResponse(health.model_dump(mode="json"))
+    # Like every 5xx, the 503 is an ErrorEnvelope; its details carry the health figures.
+    if database_up:
+        limit = settings.max_read_model_lag_seconds
+        message = f"The read model is {health.lag_seconds} s behind (limit {limit} s)."
+    else:
+        message = "The database or the read-model tables cannot be read."
+    return error_response(request, 503, "SERVICE_DEGRADED", message, health.model_dump(mode="json"))

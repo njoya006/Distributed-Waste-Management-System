@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
@@ -9,12 +8,11 @@ from app import volume
 from app.main import create_app
 from app.readmodel import MemoryReadModel, PollState
 from lab.tokens import TokenSigner
-from tests.conftest import NOW, version
+from tests.conftest import NOW, Check, version
 
 BASE = "/api/v1/analytics/volume"
 PERIOD = {"from": "2026-11-29T00:00:00Z", "to": "2026-12-06T12:00:00Z"}
 DAY = timedelta(days=1)
-Check = Callable[[str, Any], None]
 
 
 @pytest.fixture
@@ -74,6 +72,8 @@ async def test_summary_counts_locations_and_reports(
     }
     assert body["overflow_share"] == 0.333
     assert response.headers["Cache-Control"] == "private, max-age=60"
+    # Answers depend on the token, so a cache may reuse one only for the same token.
+    assert response.headers["Vary"] == "Authorization"
 
 
 @pytest.mark.anyio
@@ -103,7 +103,7 @@ async def test_as_of_after_the_last_poll_is_refused(
 ) -> None:
     response = await _get(api, signer, "summary", as_of="2026-12-06T13:00:00Z")
     assert response.status_code == 400
-    contract_schema("ApiError", response.json())
+    contract_schema("ErrorEnvelope", response.json())
     error = response.json()["error"]
     assert error["code"] == "AS_OF_NOT_AVAILABLE"
     assert error["details"] == {"data_as_of": "2026-12-06T12:00:00Z"}
@@ -178,7 +178,7 @@ async def test_too_many_cells_suggests_a_coarser_precision(
     monkeypatch.setattr(volume, "MAX_CELLS", 1)
     response = await _get(api, signer, "areas", precision=6)
     assert response.status_code == 400
-    contract_schema("ApiError", response.json())
+    contract_schema("ErrorEnvelope", response.json())
     error = response.json()["error"]
     assert error["code"] == "TOO_MANY_CELLS"
     assert error["details"] == {"cell_count": 3, "max_cells": 1, "suggested_precision": 4}
@@ -217,7 +217,7 @@ async def test_bad_parameters_are_400(
 ) -> None:
     response = await _get(api, signer, "summary", **params)
     assert response.status_code == 400
-    contract_schema("ApiError", response.json())
+    contract_schema("ErrorEnvelope", response.json())
     assert response.json()["error"]["code"] == code
 
 
@@ -252,7 +252,7 @@ async def test_before_the_first_poll_the_api_says_not_ready(
     async with httpx.AsyncClient(transport=transport, base_url="http://analytics") as api:
         response = await _get(api, signer, "summary")
     assert response.status_code == 503
-    contract_schema("ApiError", response.json())
+    contract_schema("ErrorEnvelope", response.json())
     assert response.json()["error"]["code"] == "READ_MODEL_NOT_READY"
 
 

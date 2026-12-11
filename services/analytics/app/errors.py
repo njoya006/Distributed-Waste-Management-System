@@ -5,11 +5,13 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.requestid import HEADER, request_id_of
+
 log = logging.getLogger(__name__)
 
 
 class ApiError(Exception):
-    # The ApiError schema of docs/api/analytics.yaml.
+    # An error answered with the ErrorEnvelope schema of docs/api/analytics.yaml.
     def __init__(
         self, status: int, code: str, message: str, details: dict[str, Any] | None = None
     ) -> None:
@@ -20,33 +22,40 @@ class ApiError(Exception):
         self.details = details
 
 
-def _body(code: str, message: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
-    error: dict[str, Any] = {"code": code, "message": message}
+def error_response(
+    request: Request,
+    status: int,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> JSONResponse:
+    request_id = request_id_of(request)
+    error: dict[str, Any] = {"code": code, "message": message, "request_id": request_id}
     if details is not None:
         error["details"] = details
-    return {"error": error}
+    # An error is never cached: a cached 403 or 503 would outlive its cause.
+    headers = {"Cache-Control": "no-store", HEADER: request_id}
+    if status == 401:
+        headers["WWW-Authenticate"] = "Bearer"
+    return JSONResponse({"error": error}, status_code=status, headers=headers)
 
 
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
-    async def api_error(_: Request, exc: ApiError) -> JSONResponse:
-        headers = {"WWW-Authenticate": "Bearer"} if exc.status == 401 else None
-        return JSONResponse(
-            _body(exc.code, exc.message, exc.details), status_code=exc.status, headers=headers
-        )
+    async def api_error(request: Request, exc: ApiError) -> JSONResponse:
+        return error_response(request, exc.status, exc.code, exc.message, exc.details)
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         first = exc.errors()[0]
         where = ".".join(str(part) for part in first.get("loc", ()) if part != "query")
-        return JSONResponse(
-            _body("VALIDATION_ERROR", f"{where}: {first.get('msg', 'invalid value')}"),
-            status_code=400,
-        )
+        message = f"{where}: {first.get('msg', 'invalid value')}"
+        return error_response(request, 400, "VALIDATION_ERROR", message)
 
     @app.exception_handler(Exception)
-    async def unexpected(_: Request, exc: Exception) -> JSONResponse:
-        log.exception("unexpected error")  # details go to the log, never to the client
-        return JSONResponse(
-            _body("INTERNAL_SERVER_ERROR", "An unexpected error occurred."), status_code=500
+    async def unexpected(request: Request, exc: Exception) -> JSONResponse:
+        # Details go to the log, never to the client; the request id links the two.
+        log.exception("unexpected error (request_id=%s)", request_id_of(request))
+        return error_response(
+            request, 500, "INTERNAL_SERVER_ERROR", "An unexpected error occurred."
         )

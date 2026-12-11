@@ -19,9 +19,11 @@ MIN_PRECISION, MAX_PRECISION = 4, 7
 WASTE_TYPES = frozenset(
     {"household", "plastic", "organic", "construction", "electronic", "hazardous", "mixed", "other"}
 )
-CACHE_HEADERS = {"Cache-Control": "private, max-age=60"}
+# The figures depend on the caller's token (district, role), so a shared cache must not
+# serve one caller's answer to another.
+CACHE_HEADERS = {"Cache-Control": "private, max-age=60", "Vary": "Authorization"}
 
-router = APIRouter(prefix="/api/v1/analytics/volume", tags=["Analytics"])
+router = APIRouter(prefix="/api/v1/analytics/volume", tags=["obj3"])
 
 
 def get_read_model(request: Request) -> ReadModel:

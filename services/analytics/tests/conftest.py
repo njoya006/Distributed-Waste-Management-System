@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +19,8 @@ from lab.tokens import TokenSigner
 
 NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
 CONTRACT = Path(__file__).resolve().parents[3] / "docs" / "api" / "analytics.yaml"
+# contract_schema(name, body): asserts that body matches the contract schema `name`.
+Check = Callable[[str, Any], None]
 
 
 @dataclass
