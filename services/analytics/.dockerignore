@@ -6,3 +6,5 @@ tests/
 .ruff_cache/
 .env
 compose-service.yaml
+lab/
+README.md

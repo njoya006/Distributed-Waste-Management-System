@@ -1,20 +1,22 @@
 import time
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from app.config import get_settings
 from app.db import get_engine
-from app.health import DatabaseProbe, evaluate
+from app.health import evaluate
+from app.readmodel import PostgresReadModel
 from tests.conftest import NOW, FakeProbe
 
 MAX_LAG = 900
 
 
 @pytest.mark.anyio
-async def test_healthy_without_read_model(client: httpx.AsyncClient) -> None:
+async def test_healthy_before_first_poll(client: httpx.AsyncClient) -> None:
     response = await client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "data_as_of": None, "lag_seconds": None}
@@ -28,6 +30,17 @@ async def test_database_down_is_503(client: httpx.AsyncClient, probe: FakeProbe)
     assert response.status_code == 503
     # Without the database the read-model position is unknown, so it is not reported.
     assert response.json() == {"status": "degraded", "data_as_of": None, "lag_seconds": None}
+
+
+@pytest.mark.anyio
+async def test_missing_tables_are_503(client: httpx.AsyncClient, probe: FakeProbe) -> None:
+    def no_table() -> datetime:
+        raise OperationalError("SELECT", {}, Exception("relation does not exist"))
+
+    probe.data_as_of = no_table  # type: ignore[method-assign]
+    response = await client.get("/healthz")
+    assert response.status_code == 503
+    assert response.json()["status"] == "degraded"
 
 
 @pytest.mark.anyio
@@ -83,6 +96,6 @@ def unreachable_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.mark.usefixtures("unreachable_database")
 def test_database_probe_fails_fast_on_unreachable_database() -> None:
     started = time.monotonic()
-    assert DatabaseProbe().database_up() is False
+    assert PostgresReadModel(get_engine()).ping() is False
     # Without a connect timeout this hung for minutes on Windows.
     assert time.monotonic() - started < 10

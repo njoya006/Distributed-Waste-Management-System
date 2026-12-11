@@ -1,14 +1,12 @@
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Protocol
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import Settings, get_settings
-from app.db import get_engine
 
 
 class Health(BaseModel):
@@ -19,28 +17,14 @@ class Health(BaseModel):
 
 
 class HealthProbe(Protocol):
-    def database_up(self) -> bool: ...
+    def ping(self) -> bool: ...
 
     def data_as_of(self) -> datetime | None: ...
 
 
-class DatabaseProbe:
-    def database_up(self) -> bool:
-        try:
-            with get_engine().connect() as connection:
-                connection.execute(text("SELECT 1"))
-        except SQLAlchemyError:
-            return False
-        return True
-
-    def data_as_of(self) -> datetime | None:
-        # The read model does not exist yet: it will be fed by location events
-        # once Feature 21 (PostGIS schema) is merged. Until then there is no lag.
-        return None
-
-
-def get_probe() -> HealthProbe:
-    return DatabaseProbe()
+def get_probe(request: Request) -> HealthProbe:
+    probe: HealthProbe = request.app.state.read_model
+    return probe
 
 
 def get_now() -> datetime:
@@ -68,8 +52,14 @@ def healthz(
     settings: Annotated[Settings, Depends(get_settings)],
     now: Annotated[datetime, Depends(get_now)],
 ) -> JSONResponse:
-    database_up = probe.database_up()
-    data_as_of = probe.data_as_of() if database_up else None
+    database_up = probe.ping()
+    data_as_of = None
+    if database_up:
+        try:
+            # Until the first poll completes, data_as_of is null and there is no lag to judge.
+            data_as_of = probe.data_as_of()
+        except SQLAlchemyError:  # e.g. the poller has not applied the migrations yet
+            database_up = False
     health = evaluate(database_up, data_as_of, now, settings.max_read_model_lag_seconds)
     return JSONResponse(
         health.model_dump(mode="json"),

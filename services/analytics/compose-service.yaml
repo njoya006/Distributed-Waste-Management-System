@@ -1,8 +1,9 @@
-# Compose service block for the analytics service (Feature 45).
+# Compose service blocks for the analytics service (Feature 45).
 # The root docker-compose.yml belongs to Feature 1 (feat/chore/compose-scaffold) and is
-# not on main yet. This block goes under `services:` there; paths are relative to the
+# not on main yet. These blocks go under `services:` there; paths are relative to the
 # repository root. Ports 8000-8005 are already used by the other services.
 services:
+    # API: stateless, can run several replicas behind the gateway.
     analytics:
         build: ./services/analytics
         container_name: dwms-analytics
@@ -11,6 +12,8 @@ services:
         environment:
             DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dwms}:${POSTGRES_PASSWORD:-change-me-local-dev-only}@postgis:5432/${POSTGRES_DB:-dwms}
             ANALYTICS_DB_SCHEMA: analytics
+            AUTH_JWKS_URL: ${AUTH_JWKS_URL:-}
+            AUTH_PUBLIC_KEY: ${AUTH_PUBLIC_KEY:-}
         ports:
             - '8006:8006'
         healthcheck:
@@ -25,5 +28,24 @@ services:
             timeout: 5s
             retries: 5
             start_period: 20s
+        depends_on:
+            postgis: { condition: service_healthy }
+
+    # Poller: exactly one instance. Applies the migrations, then reads Feature 18's
+    # GET /reports every 30 s into the read model (Discussion #196).
+    analytics-poller:
+        build: ./services/analytics
+        container_name: dwms-analytics-poller
+        restart: unless-stopped
+        networks: [dwms-net]
+        command: sh -c "alembic upgrade head && python -m app.poller"
+        environment:
+            DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dwms}:${POSTGRES_PASSWORD:-change-me-local-dev-only}@postgis:5432/${POSTGRES_DB:-dwms}
+            ANALYTICS_DB_SCHEMA: analytics
+            LOCATIONS_SERVICE_URL: http://locations:8001
+            # Interim until a service login exists (#250): a Feature 12 token with role admin.
+            LOCATIONS_TOKEN: ${ANALYTICS_LOCATIONS_TOKEN:-}
+        healthcheck:
+            disable: true
         depends_on:
             postgis: { condition: service_healthy }

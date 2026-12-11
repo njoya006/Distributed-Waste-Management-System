@@ -1,15 +1,28 @@
 from fastapi import FastAPI
 
-from app import health
+from app import health, volume
+from app.config import get_settings
+from app.db import get_engine
+from app.errors import register_error_handlers
+from app.readmodel import MemoryReadModel, PostgresReadModel, ReadModel
 
 
-def create_app() -> FastAPI:
+def default_read_model() -> ReadModel:
+    if get_settings().read_model_backend == "memory":
+        return MemoryReadModel()
+    return PostgresReadModel(get_engine())
+
+
+def create_app(read_model: ReadModel | None = None) -> FastAPI:
     app = FastAPI(
         title="DWMS Analytics Service",
-        version="0.1.0",
+        version="0.2.1",
         summary="Waste-volume analytics (Feature 45). Contract: docs/api/analytics.yaml",
     )
+    app.state.read_model = read_model if read_model is not None else default_read_model()
+    register_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(volume.router)
     return app
 
 
