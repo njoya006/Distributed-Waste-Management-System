@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: DWMS Analytics API — Waste Volume
-  version: 0.2.0
+  version: 0.2.1
   license:
     name: MIT
     identifier: MIT
@@ -31,7 +31,9 @@ info:
     **Locations vs reports.** Feature 18 stores each waste location as one
     report record (`id`) that is updated over time (`version`), and
     analytics keeps every version it has seen. The *end of the period* is
-    `to`, or `as_of` if that is earlier.
+    the earliest of `to`, `as_of` and `data_as_of`, so a response never
+    uses a change later than the `data_as_of` it reports, and repeating a
+    call with `as_of` set to that `data_as_of` returns the same numbers.
     - `locations` counts each record once, by its state at the end of the
       period: its newest version with `updated_at` at or before that time.
     - `reports` counts the records whose `observed_at` falls in the period,
@@ -107,6 +109,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
   /api/v1/analytics/volume/timeseries:
     get:
@@ -168,6 +171,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
   /api/v1/analytics/volume/areas:
     get:
@@ -241,6 +245,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
   /healthz:
     get:
@@ -359,6 +364,16 @@ components:
           schema: { $ref: '#/components/schemas/ApiError' }
           example:
             error: { code: FORBIDDEN, message: Analytics is limited to supervisors and admins. }
+    ServiceUnavailable:
+      description: |
+        The answer cannot be computed yet. Codes: `READ_MODEL_NOT_READY` (the
+        first poll has not finished, so `data_as_of` does not exist yet) and
+        `AUTH_UNAVAILABLE` (the token keys cannot be fetched).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          example:
+            error: { code: READ_MODEL_NOT_READY, message: Analytics has not finished its first poll yet. }
     InternalError:
       description: Unexpected internal server error.
       content:
