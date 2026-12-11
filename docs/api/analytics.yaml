@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: DWMS Analytics API — Waste Volume
-  version: 0.2.1
+  version: 0.3.0
   license:
     name: MIT
     identifier: MIT
@@ -54,15 +54,26 @@ info:
     built will be recorded in the Feature 45 ADR (module branch
     `docs/obj3/analytics-adr`).
 
+    **DWMS contract rules (Class 03).** Every operation is tagged `obj3`
+    and declares `x-tenant-scoped` and `x-audit-required` (all are reads,
+    so no audit row). Operations routed by the gateway also declare
+    `x-rate-limit`: requests per minute per caller, enforced by the
+    gateway; `areas` is lower because it is the costliest. Every `4xx`
+    and `5xx` response uses `ErrorEnvelope`, whose `request_id` is the
+    request's `X-Request-Id`; the service echoes that header on every
+    response and creates a ULID when the request has none. Error codes are
+    `UPPER_SNAKE_CASE` and stable; adding one is a minor change, removing
+    one a breaking change.
+
 servers:
   - url: /
     description: API gateway on the current host.
 
 tags:
-  - name: Analytics
-    description: Aggregated waste-volume figures.
-  - name: Health
-    description: Service health.
+  - name: obj3
+    description: |
+      Objective 3 (multi-tenant administration and analytics). This spec
+      covers Feature 45, waste-volume analytics.
 
 security:
   - bearerAuth: []
@@ -76,7 +87,10 @@ paths:
         Returns how many waste locations sit in each amount bucket at the
         end of the period, and how many reports were submitted per bucket
         during the period.
-      tags: [Analytics]
+      tags: [obj3]
+      x-tenant-scoped: true
+      x-audit-required: false
+      x-rate-limit: 60
       parameters:
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
@@ -89,6 +103,10 @@ paths:
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControl'
+            Vary:
+              $ref: '#/components/headers/Vary'
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
           content:
             application/json:
               schema:
@@ -120,26 +138,15 @@ paths:
         bucket per interval. Intervals start at midnight in the `tz` time
         zone; weeks start on Monday. A request that would return more than
         400 intervals is rejected with `RANGE_TOO_LARGE`.
-      tags: [Analytics]
+      tags: [obj3]
+      x-tenant-scoped: true
+      x-audit-required: false
+      x-rate-limit: 60
       parameters:
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
-        - name: interval
-          in: query
-          required: false
-          description: Size of each interval.
-          schema:
-            type: string
-            enum: [day, week, month]
-            default: day
-        - name: tz
-          in: query
-          required: false
-          description: IANA time zone used to cut intervals.
-          schema:
-            type: string
-            default: Africa/Douala
-            example: Africa/Douala
+        - $ref: '#/components/parameters/Interval'
+        - $ref: '#/components/parameters/Tz'
         - $ref: '#/components/parameters/WasteType'
         - $ref: '#/components/parameters/TenantId'
         - $ref: '#/components/parameters/AsOf'
@@ -149,6 +156,10 @@ paths:
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControl'
+            Vary:
+              $ref: '#/components/headers/Vary'
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
           content:
             application/json:
               schema:
@@ -186,33 +197,13 @@ paths:
         5000 cells are returned; a larger result is rejected with
         `TOO_MANY_CELLS`, whose `details` give a `suggested_precision` that
         fits.
-      tags: [Analytics]
+      tags: [obj3]
+      x-tenant-scoped: true
+      x-audit-required: false
+      x-rate-limit: 30
       parameters:
-        - name: bbox
-          in: query
-          required: false
-          description: |
-            `minLon,minLat,maxLon,maxLat` in WGS 84 (EPSG:4326). Default:
-            the smallest box holding every location of the district, so a
-            whole-district export needs no extent of its own.
-          style: form
-          explode: false
-          schema:
-            type: array
-            minItems: 4
-            maxItems: 4
-            items:
-              type: number
-          example: [9.65, 3.98, 9.80, 4.10]
-        - name: precision
-          in: query
-          required: false
-          description: Geohash length. 5 ≈ 4.9 km cells, 6 ≈ 1.2 km, 7 ≈ 150 m.
-          schema:
-            type: integer
-            minimum: 4
-            maximum: 7
-            default: 6
+        - $ref: '#/components/parameters/Bbox'
+        - $ref: '#/components/parameters/Precision'
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
         - $ref: '#/components/parameters/WasteType'
@@ -224,6 +215,10 @@ paths:
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControl'
+            Vary:
+              $ref: '#/components/headers/Vary'
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
           content:
             application/geo+json:
               schema:
@@ -252,26 +247,42 @@ paths:
       operationId: getHealth
       summary: Liveness and read-model lag
       description: |
-        Internal endpoint, not routed by the gateway. Returns `503` when
-        the service cannot reach its database or when the read model is
-        more than 15 minutes behind.
-      tags: [Health]
+        Internal endpoint, not routed by the gateway (so it has no
+        `x-rate-limit`). Returns `503` with code `SERVICE_DEGRADED` when the
+        service cannot read its database or when the read model is more
+        than 15 minutes behind; the health figures are then in `details`.
+      tags: [obj3]
+      x-tenant-scoped: false
+      x-audit-required: false
       security: []
       responses:
         '200':
           description: Service healthy.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
               example: { status: ok, data_as_of: '2026-11-30T23:58:12Z', lag_seconds: 4 }
         '503':
-          description: Service unhealthy.
+          description: Service unhealthy. `code` is `SERVICE_DEGRADED`; `details` has the `Health` fields.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Health'
-              example: { status: degraded, data_as_of: '2026-11-30T23:30:00Z', lag_seconds: 1692 }
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: SERVICE_DEGRADED
+                  message: The read model is 1692 s behind (limit 900 s).
+                  request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
+                  details: { status: degraded, data_as_of: '2026-11-30T23:30:00Z', lag_seconds: 1692 }
 
 components:
   securitySchemes:
@@ -282,6 +293,51 @@ components:
       description: Access token issued by the gateway (Feature 12, JWT login & refresh).
 
   parameters:
+    Interval:
+      name: interval
+      in: query
+      required: false
+      description: Size of each interval.
+      schema:
+        type: string
+        enum: [day, week, month]
+        default: day
+    Tz:
+      name: tz
+      in: query
+      required: false
+      description: IANA time zone used to cut intervals.
+      schema:
+        type: string
+        default: Africa/Douala
+      example: Africa/Douala
+    Bbox:
+      name: bbox
+      in: query
+      required: false
+      description: |
+        `minLon,minLat,maxLon,maxLat` in WGS 84 (EPSG:4326). Default: the
+        smallest box holding every location of the district, so a
+        whole-district export needs no extent of its own.
+      style: form
+      explode: false
+      schema:
+        type: array
+        minItems: 4
+        maxItems: 4
+        items:
+          type: number
+      example: [9.65, 3.98, 9.80, 4.10]
+    Precision:
+      name: precision
+      in: query
+      required: false
+      description: Geohash length. 5 ≈ 4.9 km cells, 6 ≈ 1.2 km, 7 ≈ 150 m.
+      schema:
+        type: integer
+        minimum: 4
+        maximum: 7
+        default: 6
     From:
       name: from
       in: query
@@ -329,58 +385,117 @@ components:
 
   headers:
     CacheControl:
-      description: Figures may be cached by the client for 60 seconds.
+      description: |
+        Figures may be cached for 60 seconds by the caller only (`private`),
+        never by a shared cache.
       schema: { type: string, example: 'private, max-age=60' }
+    Vary:
+      description: |
+        The figures depend on the caller's token (district and role), so a
+        cached answer is reused only for the same `Authorization`.
+      schema: { type: string, example: Authorization }
+    NoStore:
+      description: Errors are never cached.
+      schema: { type: string, example: no-store }
+    RequestId:
+      description: |
+        The request's correlation id: the `X-Request-Id` set by the
+        gateway, or a new ULID when the request has none. The same value is
+        in the error body's `request_id`.
+      schema: { type: string, maxLength: 64, example: 01HVXL7Q3M2K9T5R8B1C4D6E0F }
 
   responses:
     BadRequest:
       description: |
         Invalid query. Codes: `VALIDATION_ERROR`, `RANGE_TOO_LARGE`,
         `TOO_MANY_CELLS`, `AS_OF_NOT_AVAILABLE`.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/ApiError' }
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
           examples:
             rangeTooLarge:
               value:
-                error: { code: RANGE_TOO_LARGE, message: The period must not exceed 366 days or 400 intervals. }
+                error:
+                  code: RANGE_TOO_LARGE
+                  message: The period must not exceed 366 days or 400 intervals.
+                  request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
             tooManyCells:
               value:
                 error:
                   code: TOO_MANY_CELLS
                   message: The box holds 7412 cells at precision 7; at most 5000 are returned.
+                  request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
                   details: { cell_count: 7412, max_cells: 5000, suggested_precision: 6 }
     Unauthorized:
       description: Missing, expired or invalid access token.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        WWW-Authenticate:
+          schema: { type: string, example: Bearer }
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/ApiError' }
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
           example:
-            error: { code: UNAUTHORIZED, message: A valid access token is required. }
+            error:
+              code: UNAUTHORIZED
+              message: A valid access token is required.
+              request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
     Forbidden:
       description: The caller's role or district does not allow this request.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/ApiError' }
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
           example:
-            error: { code: FORBIDDEN, message: Analytics is limited to supervisors and admins. }
+            error:
+              code: FORBIDDEN
+              message: Analytics is limited to supervisors and admins.
+              request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
     ServiceUnavailable:
       description: |
         The answer cannot be computed yet. Codes: `READ_MODEL_NOT_READY` (the
         first poll has not finished, so `data_as_of` does not exist yet) and
         `AUTH_UNAVAILABLE` (the token keys cannot be fetched).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/ApiError' }
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
           example:
-            error: { code: READ_MODEL_NOT_READY, message: Analytics has not finished its first poll yet. }
+            error:
+              code: READ_MODEL_NOT_READY
+              message: Analytics has not finished its first poll yet.
+              request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
     InternalError:
       description: Unexpected internal server error.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/ApiError' }
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
           example:
-            error: { code: INTERNAL_SERVER_ERROR, message: An unexpected error occurred. }
+            error:
+              code: INTERNAL_SERVER_ERROR
+              message: An unexpected error occurred.
+              request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
 
   schemas:
     AmountBucket:
@@ -521,7 +636,11 @@ components:
         data_as_of: { type: [string, 'null'], format: date-time }
         lag_seconds: { type: [integer, 'null'], minimum: 0 }
 
-    ApiError:
+    ErrorEnvelope:
+      description: |
+        The one error shape of every `4xx` and `5xx` response (DWMS
+        contract rule 4). It is wrapped in `error`, as in the gateway's
+        responses.
       type: object
       additionalProperties: false
       required: [error]
@@ -529,19 +648,40 @@ components:
         error:
           type: object
           additionalProperties: false
-          required: [code, message]
+          required: [code, message, request_id]
           properties:
             code:
               type: string
-              description: Machine-readable error code.
+              description: Stable, machine-readable error code.
+              enum:
+                - VALIDATION_ERROR
+                - RANGE_TOO_LARGE
+                - TOO_MANY_CELLS
+                - AS_OF_NOT_AVAILABLE
+                - UNAUTHORIZED
+                - FORBIDDEN
+                - READ_MODEL_NOT_READY
+                - AUTH_UNAVAILABLE
+                - INTERNAL_SERVER_ERROR
+                - SERVICE_DEGRADED
               example: VALIDATION_ERROR
             message:
               type: string
-              description: Human-readable explanation of the error.
+              description: |
+                Human-readable explanation. Never contains a stack trace or
+                another district's data.
+            request_id:
+              type: string
+              description: |
+                The request's `X-Request-Id` (also sent as that response
+                header). Quote it when reporting a problem: it finds the
+                request in every service's logs.
+              example: 01HVXL7Q3M2K9T5R8B1C4D6E0F
             details:
               type: object
               description: |
                 Extra facts about the error, when they help the client
                 recover. For `TOO_MANY_CELLS`: `cell_count`, `max_cells` and
-                `suggested_precision` (the highest precision that fits).
+                `suggested_precision` (the highest precision that fits). For
+                `SERVICE_DEGRADED`: the `Health` fields.
               additionalProperties: true
