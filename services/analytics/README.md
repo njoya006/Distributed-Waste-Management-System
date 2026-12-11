@@ -27,9 +27,9 @@ Within the stack set by CONTRIBUTING.md; exact versions are pinned in `pyproject
 |---|---|
 | API contract | Done: `docs/api/analytics.yaml` |
 | Service skeleton and `GET /healthz` | Done |
-| Read model | Waits for Feature 21 and for the choice of how report changes reach analytics (#51, #196) |
+| Read model | Next: polls Feature 18's `GET /reports?updated_since=…` (agreed in #196), built against a local mock of Feature 18 (lecturer's advice in #111) |
 | `summary`, `timeseries` and `areas` endpoints | Built on the read model, after it |
-| Role checks | Role names wait for Feature 16 (#172) |
+| Role checks | Role names wait for #197; the poller's own login (`service` role) waits for #250 |
 | Compose block | `compose-service.yaml`, asked to be added to the root file by Feature 1 (#97, #145) |
 
 ## Endpoints
@@ -45,9 +45,15 @@ Within the stack set by CONTRIBUTING.md; exact versions are pinned in `pyproject
 
 - **Own read model.** CONTRIBUTING.md forbids reading another service's database, so analytics
   never queries the `locations` or `requests` schemas. It keeps its own copy of the report data
-  (the *read model*) in the `analytics` schema, fed by report changes from Feature 18. This copy
-  can lag behind the live map, so every response carries `data_as_of`: the time of the newest
-  change applied.
+  (the *read model*) in the `analytics` schema, filled by polling Feature 18's
+  `GET /reports?updated_since=…` (#196). This copy can lag behind the live map, so every response
+  carries `data_as_of`: the instant up to which the read model is complete (the start of the last
+  complete poll, minus a 10-second overlap for writes still committing). Passing the same `as_of`
+  to several calls makes them use one snapshot.
+- **Locations and reports.** Feature 18 keeps one record per waste location and updates it
+  through versions; analytics stores every version it sees. A *location* is counted by its state
+  at the end of the period; a *report* is a record whose `observed_at` falls in the period.
+  Records marked `invalid` are left out.
 - **Health.** `GET /healthz` answers `503` when the database is unreachable or when the read
   model is more than 15 minutes behind (`MAX_READ_MODEL_LAG_SECONDS`). Exactly 15 minutes is
   still healthy. While the read model does not exist, and whenever the database is down,
@@ -56,7 +62,7 @@ Within the stack set by CONTRIBUTING.md; exact versions are pinned in `pyproject
   tokens are allowed. Results are limited to the caller's `tenant_id`; only an `admin` may read
   another district.
 - **Amount buckets.** `empty`, `low`, `moderate`, `high`, `overflow` as in the README palette,
-  plus `unknown` for a location with no report in the last 7 days.
+  plus `unknown` for a location unchanged for more than 7 days.
 - **Limits.** A period of at most 366 days, at most 400 time-series intervals and at most 5000
   area cells, so no single request can run an unbounded aggregation.
 
@@ -128,9 +134,15 @@ keep them aligned with the code:
 | Decision | Status | Where it is discussed or defined |
 |---|---|---|
 | Own read model instead of reading the `locations` schema | Decided | CONTRIBUTING.md rule; contract, "Freshness" |
-| How the read model receives report changes (events or API reads) | **Open** | #51, #196 |
+| Read model filled by polling `GET /reports?updated_since=…` (overlap 10 s, de-duplicate by `(id, version)`, read every page); events may replace it later | Decided | #196, #51 |
+| `data_as_of` = instant the read model is complete up to; `as_of` pins one snapshot | Decided | Contract 0.2.0, "Freshness"; review on #149 |
+| `locations` by state at the end of the period, `reports` by `observed_at`; `invalid` records left out | Decided | Contract 0.2.0, "Locations vs reports"; #196 |
+| Heatmap weight defined once, by Feature 47, from `by_bucket` | Decided | `docs/api/analytics-export.yaml` (#198); review on #149 |
+| `bbox` optional (district extent by default); `TOO_MANY_CELLS` gives a `suggested_precision` | Decided | Contract 0.2.0, `/volume/areas`; review on #149 |
+| Locations per bucket over time (not only reports) | **Open**, later version | Review on #149 |
+| How the poller logs in (`service` role, client credentials) | **Open** | #250 |
 | Geohash cells for areas (precision 4–7, at most 5000 cells) | Decided | Contract, `/volume/areas` |
 | Limits: 366 days, 400 intervals | Decided | Contract, `To` parameter and `/volume/timeseries` |
 | `/healthz` answers `503` above 15 minutes of lag | Decided | Contract, `/healthz`; `app/health.py` |
 | `unknown` bucket for no report in 7 days | Decided | README palette ("Unknown / stale"); contract |
-| Role names allowed to read analytics (`supervisor`, `admin`) | **Open** | #172 (Feature 16) |
+| Role names allowed to read analytics (`supervisor`, `admin`) | **Open** | #172, #197 |

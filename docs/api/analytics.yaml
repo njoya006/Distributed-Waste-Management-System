@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: DWMS Analytics API — Waste Volume
-  version: 0.1.0
+  version: 0.2.0
   license:
     name: MIT
     identifier: MIT
@@ -24,20 +24,32 @@ info:
 
     **Amount buckets.** The buckets of the README palette specification
     (Dimension A — waste amount): `empty`, `low`, `moderate`, `high`,
-    `overflow`. Analytics adds `unknown` for a waste location whose latest
-    report is older than 7 days at the end of the requested period,
-    matching the palette's "Unknown / stale" rule.
+    `overflow`. Analytics adds `unknown` for a waste location that has not
+    changed for more than 7 days at the end of the period, matching the
+    palette's "Unknown / stale" rule.
 
-    **Locations vs reports.** A waste location can receive many reports.
-    `locations` counts each location once, using its latest report at the
-    end of the period. `reports` counts every report submitted during the
-    period.
+    **Locations vs reports.** Feature 18 stores each waste location as one
+    report record (`id`) that is updated over time (`version`), and
+    analytics keeps every version it has seen. The *end of the period* is
+    `to`, or `as_of` if that is earlier.
+    - `locations` counts each record once, by its state at the end of the
+      period: its newest version with `updated_at` at or before that time.
+    - `reports` counts the records whose `observed_at` falls in the period,
+      by the amount bucket first seen for them (normally the one
+      submitted).
+    - Records whose state at the end of the period is `invalid` are left
+      out of both.
 
     **Freshness.** The analytics service does not read the `locations`
-    database directly. It keeps its own read model fed by location events,
-    so its data can lag behind the live map. Every response carries
-    `data_as_of`, the timestamp of the newest event applied. How the read
-    model is built will be recorded in the Feature 45 ADR (module branch
+    database. It keeps its own read model, filled by polling Feature 18's
+    `GET /reports?updated_since=…` (agreed in Discussion #196; events can
+    replace polling later without changing this API). The read model can
+    lag behind the live map, so every response carries `data_as_of`: the
+    instant up to which the read model is complete (the start of the last
+    complete poll, minus a 10-second overlap for writes still committing).
+    Clients that need several responses to agree, such as a PDF report
+    (Feature 47), pass the same `as_of` to each. How the read model is
+    built will be recorded in the Feature 45 ADR (module branch
     `docs/obj3/analytics-adr`).
 
 servers:
@@ -68,6 +80,7 @@ paths:
         - $ref: '#/components/parameters/To'
         - $ref: '#/components/parameters/WasteType'
         - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AsOf'
       responses:
         '200':
           description: Summary computed.
@@ -126,6 +139,7 @@ paths:
             example: Africa/Douala
         - $ref: '#/components/parameters/WasteType'
         - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AsOf'
       responses:
         '200':
           description: Time series computed.
@@ -162,18 +176,21 @@ paths:
       description: |
         Groups waste locations inside a bounding box into geohash cells and
         returns one GeoJSON point (the cell centre) per non-empty cell. The
-        bucket of a location is its latest report at the end of the
-        period. The result is meant for charts and for the heatmap export
-        (Feature 47). At most 5000 cells are returned; a larger result is
-        rejected with `TOO_MANY_CELLS`, so the client should zoom in or
-        lower `precision`.
+        bucket of a location is its state at the end of the period. The
+        result is meant for charts and for the heatmap export (Feature 47),
+        whose contract defines the heatmap weight from `by_bucket`. At most
+        5000 cells are returned; a larger result is rejected with
+        `TOO_MANY_CELLS`, whose `details` give a `suggested_precision` that
+        fits.
       tags: [Analytics]
       parameters:
         - name: bbox
           in: query
-          required: true
+          required: false
           description: |
-            `minLon,minLat,maxLon,maxLat` in WGS 84 (EPSG:4326).
+            `minLon,minLat,maxLon,maxLat` in WGS 84 (EPSG:4326). Default:
+            the smallest box holding every location of the district, so a
+            whole-district export needs no extent of its own.
           style: form
           explode: false
           schema:
@@ -196,6 +213,7 @@ paths:
         - $ref: '#/components/parameters/To'
         - $ref: '#/components/parameters/WasteType'
         - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AsOf'
       responses:
         '200':
           description: Cells computed.
@@ -292,6 +310,17 @@ components:
       description: Admin only. Reads another district; other roles get `403` if it differs from their own.
       schema: { type: string }
       example: district-douala-01
+    AsOf:
+      name: as_of
+      in: query
+      required: false
+      description: |
+        Compute as if the read model held only the changes with `updated_at`
+        at or before this instant, so several calls with the same `as_of`
+        agree. It must not be later than the current `data_as_of`
+        (`AS_OF_NOT_AVAILABLE`). The response's `data_as_of` is then `as_of`.
+      schema: { type: string, format: date-time }
+      example: '2026-11-30T23:58:12Z'
 
   headers:
     CacheControl:
@@ -302,12 +331,20 @@ components:
     BadRequest:
       description: |
         Invalid query. Codes: `VALIDATION_ERROR`, `RANGE_TOO_LARGE`,
-        `TOO_MANY_CELLS`.
+        `TOO_MANY_CELLS`, `AS_OF_NOT_AVAILABLE`.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ApiError' }
-          example:
-            error: { code: RANGE_TOO_LARGE, message: The period must not exceed 366 days or 400 intervals. }
+          examples:
+            rangeTooLarge:
+              value:
+                error: { code: RANGE_TOO_LARGE, message: The period must not exceed 366 days or 400 intervals. }
+            tooManyCells:
+              value:
+                error:
+                  code: TOO_MANY_CELLS
+                  message: The box holds 7412 cells at precision 7; at most 5000 are returned.
+                  details: { cell_count: 7412, max_cells: 5000, suggested_precision: 6 }
     Unauthorized:
       description: Missing, expired or invalid access token.
       content:
@@ -373,7 +410,9 @@ components:
         data_as_of:
           type: string
           format: date-time
-          description: Timestamp of the newest location event applied to the read model.
+          description: |
+            Instant up to which the read model is complete (start of the last
+            complete poll minus the 10-second overlap), or `as_of` when given.
 
     VolumeSummary:
       allOf:
@@ -484,3 +523,10 @@ components:
             message:
               type: string
               description: Human-readable explanation of the error.
+            details:
+              type: object
+              description: |
+                Extra facts about the error, when they help the client
+                recover. For `TOO_MANY_CELLS`: `cell_count`, `max_cells` and
+                `suggested_precision` (the highest precision that fits).
+              additionalProperties: true
