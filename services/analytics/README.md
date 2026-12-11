@@ -1,7 +1,7 @@
 # Analytics Service (`services/analytics`)
 
 Objective 3. **Feature 45 (Waste-volume analytics), IMP.** Claim: Discussion #148 ·
-PR #149 into `feat/obj3/analytics-volume` · Contract: [`docs/api/analytics.yaml`](../../docs/api/analytics.yaml) (0.2.1).
+PR #149 into `feat/obj3/analytics-volume` · Contract: [`docs/api/analytics.yaml`](../../docs/api/analytics.yaml) (0.3.0).
 
 Feature 47 (heatmap & PDF export) is built in the same service, with its own contract
 (`docs/api/analytics-export.yaml`, PR #198).
@@ -28,7 +28,7 @@ Within the stack set by CONTRIBUTING.md; exact versions are pinned in `pyproject
 
 | Part | State |
 |---|---|
-| API contract | Done: `docs/api/analytics.yaml` 0.2.1 |
+| API contract | Done: `docs/api/analytics.yaml` 0.3.0, following the DWMS contract rules of Class 03 |
 | Read model (`analytics` schema) and its migration | Done |
 | Poller of Feature 18's `GET /reports?updated_since=…` (#196) | Done, tested against a local stand-in of Feature 18 (lecturer's advice in #111) |
 | `summary`, `timeseries` and `areas` endpoints | Done |
@@ -47,7 +47,16 @@ Within the stack set by CONTRIBUTING.md; exact versions are pinned in `pyproject
 | `GET /api/v1/analytics/volume/areas` | GeoJSON geohash cells (optionally inside a `bbox`), for charts and the Feature 47 heatmap |
 
 The three `volume` endpoints need a `Bearer` token and answer with `Cache-Control: private,
-max-age=60`. Errors use the contract's `{"error": {"code", "message", "details"?}}` shape.
+max-age=60` and `Vary: Authorization` (the figures depend on the caller's token).
+
+Every response carries `X-Request-Id`: the gateway's value, or a new ULID when the request has
+none. Every error (`4xx`, `5xx`, including `/healthz`'s `503`) is the contract's `ErrorEnvelope`,
+`{"error": {"code", "message", "request_id", "details"?}}`, sent with `Cache-Control: no-store`.
+`request_id` is the same id, and the log line of an unexpected error carries it too.
+
+In the contract every operation is tagged `obj3` and declares `x-tenant-scoped`,
+`x-audit-required` (`false`: every endpoint only reads) and, for those routed by the gateway,
+`x-rate-limit` (60 requests per minute; 30 for `areas`, the costliest).
 
 ## How it works
 
@@ -77,10 +86,10 @@ max-age=60`. Errors use the contract's `{"error": {"code", "message", "details"?
   `dwms-auth-service`, audience `dwms-microservices`). Allowed roles: `ANALYTICS_ROLES`
   (`supervisor,admin` until #197). Results are limited to the caller's `tenant_id`; only an
   `admin` may read another district.
-- **Health.** `GET /healthz` answers `503` when the database is unreachable or when the read
-  model is more than 15 minutes behind (`MAX_READ_MODEL_LAG_SECONDS`). Exactly 15 minutes is
-  still healthy. Before the first poll, and whenever the database is down, `data_as_of` and
-  `lag_seconds` are `null`. The rules are in `app/health.py` (`evaluate`).
+- **Health.** `GET /healthz` answers `503` (`SERVICE_DEGRADED`, with the health figures in
+  `details`) when the database is unreachable or when the read model is more than 15 minutes
+  behind (`MAX_READ_MODEL_LAG_SECONDS`). Exactly 15 minutes is still healthy. Before the first
+  poll, and whenever the database is down, `data_as_of` and `lag_seconds` are `null`. The rules are in `app/health.py` (`evaluate`).
 - **Amount buckets.** `empty`, `low`, `moderate`, `high`, `overflow` as in the README palette,
   plus `unknown` for a location unchanged for more than 7 days.
 - **Limits.** A period of at most 366 days, at most 400 time-series intervals and at most 5000
@@ -152,7 +161,8 @@ the root `docker-compose.yml` is [`compose-service.yaml`](compose-service.yaml).
 | `app/aggregate.py` | Counting: buckets, intervals, geohash cells (no database code) |
 | `app/geohash.py` | Geohash encode and cell centre |
 | `app/auth.py` | Token and role checks |
-| `app/errors.py` | The contract's error body for every error |
+| `app/errors.py` | The contract's `ErrorEnvelope` for every error |
+| `app/requestid.py` | `X-Request-Id`: kept from the gateway or created (ULID), echoed on every response |
 | `app/volume.py` | Feature 45's three endpoints |
 | `app/health.py` | `GET /healthz` and its rules |
 | `alembic/` | Migration `0001_create_read_model` (reversible) |
@@ -166,13 +176,15 @@ so the two PRs do not edit the same files. Feature 47 can reuse `ReadModel` and 
 ## Checks
 
 ```bash
-python -m pytest -q          # 77 tests
+python -m pytest -q          # 102 tests
 ruff check . && ruff format --check .
 mypy app tests lab           # strict
 ```
 
 The tests cover the counting rules, the API (values, errors, roles, districts, `as_of`, and
-every response checked against the contract's schemas), the poller (paging, overlap, watermark,
+every response checked against the contract's schemas), the request id, the contract rules
+(tags, extension flags, naming, every error an `ErrorEnvelope`, every code the service sends
+listed in the contract), the poller (paging, overlap, watermark,
 failure), the token checks, the SQL the PostgreSQL read model sends (compiled, not run) and the
 migration's SQL (offline). Integration and end-to-end tests belong to the Feature 45 TEST role.
 
@@ -201,11 +213,17 @@ keep them aligned with the code:
 | `data_as_of` = instant the read model is complete up to; answers never go past it; `as_of` pins one snapshot | Decided | Contract 0.2.1, "Freshness" and "Locations vs reports"; review on #149 |
 | `locations` by state at the end of the period, `reports` by `observed_at`; `invalid` records left out | Decided | Contract, "Locations vs reports"; #196 |
 | `503` codes `READ_MODEL_NOT_READY` (before the first poll) and `AUTH_UNAVAILABLE` (no key) | Decided | Contract 0.2.1, `ServiceUnavailable` |
+| DWMS contract rules: `obj3` tag, `x-tenant-scoped`, `x-audit-required`, `x-rate-limit` (60/min, `areas` 30/min) | Decided | Class 03 rules 2–3; contract 0.3.0 |
+| One error shape, `ErrorEnvelope`, wrapped in `error` like the gateway (#98) and Feature 17 (#264), with `request_id` | Decided | Class 03 rule 4; contract 0.3.0 |
+| `X-Request-Id` kept from the gateway or created as a ULID; errors never cached (`no-store`) | Decided | Class 03 (headers, caching); contract 0.3.0 |
+| `Vary: Authorization` on cached answers | Decided | Class 03 (caching); contract 0.3.0 |
+| Path prefix `/api/v1/analytics` (the slides show `/v1/api/...`) | **Open**; kept, as Feature 47 (#198) and the gateway auth routes use it | Class 03 rule 3 |
+| Error code style: `UPPER_SNAKE` here, `snake_case` in the gateway and Feature 17 | **Open** | Class 03 rule 4; #98, #264 |
 | Heatmap weight defined once, by Feature 47, from `by_bucket` | Decided | `docs/api/analytics-export.yaml` (#198); review on #149 |
 | `bbox` optional (district extent by default); `TOO_MANY_CELLS` gives a `suggested_precision` | Decided | Contract, `/volume/areas`; review on #149 |
 | Geohash cells for areas (precision 4–7, at most 5000 cells) | Decided | Contract, `/volume/areas` |
 | Limits: 366 days, 400 intervals | Decided | Contract, `To` parameter and `/volume/timeseries` |
-| `/healthz` answers `503` above 15 minutes of lag | Decided | Contract, `/healthz`; `app/health.py` |
+| `/healthz` answers `503` (`SERVICE_DEGRADED`) above 15 minutes of lag | Decided | Contract, `/healthz`; `app/health.py` |
 | `unknown` bucket for no change in 7 days | Decided | README palette ("Unknown / stale"); contract |
 | Locations per bucket over time (not only reports) | **Open**, later version | Review on #149 |
 | How the poller logs in (`service` role, client credentials) | **Open**; `admin` token meanwhile | #250 |
