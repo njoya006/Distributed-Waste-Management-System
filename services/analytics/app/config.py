@@ -4,6 +4,8 @@ from typing import Literal
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.roles import ROLES
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -30,7 +32,7 @@ class Settings(BaseSettings):
     jwt_issuer: str = "dwms-auth-service"
     jwt_audience: str = "dwms-microservices"
     jwt_leeway_seconds: int = Field(default=30, ge=0)
-    # Comma-separated. Provisional until the role names are settled (#197).
+    # Comma-separated ADR-0001 roles (app/roles.py) that may read analytics (#197).
     analytics_roles: str = "supervisor,admin"
 
     # Poller (python -m app.poller): reads Feature 18's GET /reports (Discussion #196).
@@ -49,6 +51,17 @@ class Settings(BaseSettings):
         if separator and scheme.split("+")[0] in ("postgresql", "postgres"):
             return f"postgresql+psycopg://{rest}"
         return url
+
+    @field_validator("analytics_roles")
+    @classmethod
+    def only_adr_roles(cls, value: str) -> str:
+        # A misspelt or retired role name must stop the start-up, not lock everyone out.
+        roles = {r.strip() for r in value.split(",") if r.strip()}
+        if not roles:
+            raise ValueError("ANALYTICS_ROLES names no role")
+        if unknown := roles - ROLES:
+            raise ValueError(f"ANALYTICS_ROLES has roles outside ADR-0001: {sorted(unknown)}")
+        return value
 
     @property
     def allowed_roles(self) -> frozenset[str]:

@@ -7,6 +7,7 @@ from fastapi import Depends, Header
 
 from app.config import Settings, get_settings
 from app.errors import ApiError
+from app.roles import ROLES
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ def verify_token(token: str, settings: Settings) -> Principal:
     except jwt.PyJWTError as exc:
         raise ApiError(401, "UNAUTHORIZED", "A valid access token is required.") from exc
     role, tenant = claims.get("role"), claims.get("tenant_id")
-    if not isinstance(role, str) or not isinstance(tenant, str) or not tenant:
+    if not isinstance(role, str) or not role or not isinstance(tenant, str) or not tenant:
         raise ApiError(401, "UNAUTHORIZED", "The token lacks the role or tenant_id claim.")
     return Principal(user_id=str(claims["sub"]), role=role, tenant_id=tenant)
 
@@ -63,6 +64,9 @@ def get_principal(
     if scheme.lower() != "bearer" or not token:
         raise ApiError(401, "UNAUTHORIZED", "A valid access token is required.")
     principal = verify_token(token.strip(), settings)
+    if principal.role not in ROLES:
+        # Signed by the gateway but outside ADR-0001 (#197): never guess its rights.
+        raise ApiError(403, "FORBIDDEN", f"The role {principal.role!r} is not a DWMS role.")
     if principal.role not in settings.allowed_roles:
         raise ApiError(403, "FORBIDDEN", f"The role {principal.role!r} cannot read analytics.")
     return principal

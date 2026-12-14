@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: DWMS Analytics API — Waste Volume
-  version: 0.3.0
+  version: 0.3.1
   license:
     name: MIT
     identifier: MIT
@@ -12,10 +12,13 @@ info:
     (`services/analytics/`, Python + FastAPI) and reached only through the
     API gateway under `/api/v1/analytics`.
 
-    **Who can call it.** Only `supervisor` and `admin` roles. `citizen` and
-    `field_agent` tokens receive `403`. The access token comes from Feature 12
-    (JWT login & refresh) and the roles from Feature 16 (RBAC & membership);
-    the role names here are provisional until Feature 16 is merged.
+    **Who can call it.** Only `supervisor` and `admin` roles. The access
+    token comes from Feature 12 (JWT login & refresh). Its `role` claim must
+    be one of the ADR-0001 roles decided in #197: `citizen`, `field_agent`,
+    `supervisor`, `admin`, `sensor` ("operator" is the persona name of
+    `supervisor`, and "reporter" is not a role). `citizen`, `field_agent` and
+    `sensor` tokens receive `403`; so does any role outside that list. A
+    token without a `role` or `tenant_id` claim receives `401`.
 
     **Tenancy.** Results are always limited to the caller's `tenant_id`
     claim. The gateway removes any client-supplied `X-Tenant-Id` header and
@@ -449,7 +452,10 @@ components:
               message: A valid access token is required.
               request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
     Forbidden:
-      description: The caller's role or district does not allow this request.
+      description: |
+        The caller's role or district does not allow this request: a role
+        other than `supervisor` or `admin`, a role that is not an ADR-0001
+        role, or a `tenant_id` other than the caller's for a non-admin.
       headers:
         Cache-Control:
           $ref: '#/components/headers/NoStore'
@@ -461,7 +467,7 @@ components:
           example:
             error:
               code: FORBIDDEN
-              message: Analytics is limited to supervisors and admins.
+              message: The role 'citizen' cannot read analytics.
               request_id: 01HVXL7Q3M2K9T5R8B1C4D6E0F
     ServiceUnavailable:
       description: |

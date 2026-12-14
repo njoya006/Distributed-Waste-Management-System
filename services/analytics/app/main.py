@@ -17,7 +17,7 @@ def default_read_model() -> ReadModel:
 def create_app(read_model: ReadModel | None = None) -> FastAPI:
     app = FastAPI(
         title="DWMS Analytics Service",
-        version="0.3.0",
+        version="0.3.1",
         summary="Waste-volume analytics (Feature 45). Contract: docs/api/analytics.yaml",
     )
     app.state.read_model = read_model if read_model is not None else default_read_model()

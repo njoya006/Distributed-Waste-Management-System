@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from app.config import get_settings
+from app.roles import ROLES
 from lab.tokens import TokenSigner
 
 SUMMARY = "/api/v1/analytics/volume/summary"
@@ -46,28 +47,64 @@ async def test_token_signed_by_another_key_is_401(api: httpx.AsyncClient) -> Non
     assert response.status_code == 401
 
 
+def test_roles_are_the_adr_0001_enum() -> None:
+    # #197: these five, exactly; "operator" is a persona of supervisor, "reporter" no role.
+    assert {"citizen", "field_agent", "supervisor", "admin", "sensor"} == ROLES
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("role", ["citizen", "field_agent"])
-async def test_roles_outside_analytics_are_403(
+@pytest.mark.parametrize(
+    ("role", "status"),
+    [
+        ("supervisor", 200),
+        ("admin", 200),
+        ("citizen", 403),
+        ("field_agent", 403),
+        ("sensor", 403),
+    ],
+)
+async def test_every_adr_role_gets_its_answer(
+    api: httpx.AsyncClient, signer: TokenSigner, role: str, status: int
+) -> None:
+    response = await api.get(
+        SUMMARY, params=PERIOD, headers=_bearer(signer.token(role, "district-douala-01"))
+    )
+    assert response.status_code == status
+    if status == 403:
+        assert response.json()["error"]["code"] == "FORBIDDEN"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("role", ["operator", "reporter", "service", "Admin", "superuser"])
+async def test_unknown_roles_are_rejected(
     api: httpx.AsyncClient, signer: TokenSigner, role: str
 ) -> None:
     response = await api.get(
         SUMMARY, params=PERIOD, headers=_bearer(signer.token(role, "district-douala-01"))
     )
     assert response.status_code == 403
-    assert response.json()["error"]["code"] == "FORBIDDEN"
+    error = response.json()["error"]
+    assert error["code"] == "FORBIDDEN"
+    assert error["message"] == f"The role {role!r} is not a DWMS role."
+
+
+@pytest.mark.anyio
+async def test_empty_role_is_401(api: httpx.AsyncClient, signer: TokenSigner) -> None:
+    response = await api.get(
+        SUMMARY, params=PERIOD, headers=_bearer(signer.token("", "district-douala-01"))
+    )
+    assert response.status_code == 401
 
 
 @pytest.mark.anyio
 async def test_allowed_roles_follow_the_setting(
     api: httpx.AsyncClient, signer: TokenSigner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # If #197 settles on "operator", only the setting changes.
-    monkeypatch.setenv("ANALYTICS_ROLES", "operator,admin")
+    monkeypatch.setenv("ANALYTICS_ROLES", "admin")
     get_settings.cache_clear()
-    operator = signer.token("operator", "district-douala-01")
+    admin = signer.token("admin", "district-douala-01")
     supervisor = signer.token("supervisor", "district-douala-01")
-    assert (await api.get(SUMMARY, params=PERIOD, headers=_bearer(operator))).status_code == 200
+    assert (await api.get(SUMMARY, params=PERIOD, headers=_bearer(admin))).status_code == 200
     assert (await api.get(SUMMARY, params=PERIOD, headers=_bearer(supervisor))).status_code == 403
 
 
