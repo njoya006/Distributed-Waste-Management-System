@@ -1,8 +1,8 @@
 # Compose blocks for the analytics service (Feature 45), in the layout of the root
 # docker-compose.yml of Feature 1 (PR #97, feat/chore/compose-scaffold): one PostGIS
 # container per service, network `dwms`, internal ports only, `application` profile.
-# PR #97 already has `analytics` and `analytics-db`; this file adds what the service
-# needs on top: the `analytics-poller` block and AUTH_JWKS_URL.
+# PR #97 has both blocks below exactly as written here (commits b564d88 and 01e92a7),
+# plus `analytics-db`. Keep the two files the same when either changes.
 services:
   # API: stateless and read-only, so it can run several replicas behind the gateway.
   analytics:
